@@ -2,17 +2,21 @@
 """SECTOR ZERO — a wave-survival FPS played entirely in the terminal.
 
 Run with:
-    python3 fps.py
+    python3 fps.py            choose EASY or NORMAL at the title screen
+    python3 fps.py easy       start directly on EASY
 
 Controls:
     W / S or Up / Down    move forward / backward
     A / D                 strafe left / right
     Left / Right          turn
     Space                 fire
-    R                     reload
+    R                     reload (EASY reloads for you)
+    H                     help screen
     M                     toggle the minimap
     P                     pause / resume
     Q                     quit
+
+EASY mode: fewer, slower enemies, aim assist, and auto-reload.
 
 Only the Python standard library is required. For the best experience, use a
 terminal of at least 80x24 characters.
@@ -24,8 +28,10 @@ import curses
 import math
 import os
 import random
+import sys
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -84,6 +90,75 @@ MAX_DEPTH = 40.0
 HIGHSCORE_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), ".sector_zero_highscore"
 )
+
+
+@dataclass(frozen=True)
+class Difficulty:
+    """Tuning knobs for one difficulty level. NORMAL keeps the original numbers."""
+
+    key: str
+    label: str
+    wave_count: Callable[[int], int]
+    enemy_health: Callable[[int], int]
+    enemy_speed: Callable[[int], float]
+    enemy_damage: Callable[[int], int]
+    enemy_spawn_cooldown: tuple[float, float]
+    shot_damage: int
+    aim_radius: float
+    aim_min_angle: float
+    attack_range: float
+    attack_cooldown: tuple[float, float]
+    hit_chance: Callable[[float], float]
+    drop_chance: float
+    auto_reload: bool
+    wave_message: str
+    first_kill_message: str
+    idle_message: str
+
+
+NORMAL = Difficulty(
+    key="normal",
+    label="NORMAL",
+    wave_count=lambda wave: min(2 + wave, len(SPAWN_POINTS)),
+    enemy_health=lambda wave: 55 + min(45, (wave - 1) * 5),
+    enemy_speed=lambda wave: min(1.65, 0.90 + wave * 0.08),
+    enemy_damage=lambda wave: min(13, 6 + wave),
+    enemy_spawn_cooldown=(0.7, 1.5),
+    shot_damage=40,
+    aim_radius=0.34,
+    aim_min_angle=0.025,
+    attack_range=8.5,
+    attack_cooldown=(0.85, 1.35),
+    hit_chance=lambda distance: max(0.25, 0.82 - distance * 0.065),
+    drop_chance=0.34,
+    auto_reload=False,
+    wave_message="WAVE {wave} — {count} hostiles inbound",
+    first_kill_message="Hostile neutralized +{reward}",
+    idle_message="Clear the sector. Stay mobile.",
+)
+
+EASY = Difficulty(
+    key="easy",
+    label="EASY",
+    wave_count=lambda wave: min(1 + wave // 2, len(SPAWN_POINTS)),
+    enemy_health=lambda wave: 50 + min(50, (wave - 1) * 6),
+    enemy_speed=lambda wave: min(1.0, 0.50 + wave * 0.06),
+    enemy_damage=lambda wave: min(8, 3 + wave // 2),
+    enemy_spawn_cooldown=(1.2, 2.0),
+    shot_damage=45,
+    aim_radius=0.60,
+    aim_min_angle=0.07,
+    attack_range=6.5,
+    attack_cooldown=(1.3, 2.0),
+    hit_chance=lambda distance: max(0.12, 0.50 - distance * 0.045),
+    drop_chance=0.55,
+    auto_reload=True,
+    wave_message="WAVE {wave} — {count} enemies incoming!",
+    first_kill_message="Enemy down! +{reward}",
+    idle_message="Find the red enemies. The + in the middle is your aim.",
+)
+
+DIFFICULTIES = {"easy": EASY, "normal": NORMAL}
 
 
 def wrap_angle(angle: float) -> float:
@@ -209,8 +284,9 @@ class Pickup:
 class Game:
     """Complete game simulation. Rendering and keyboard input live below."""
 
-    def __init__(self, seed: int | None = None):
+    def __init__(self, seed: int | None = None, difficulty: Difficulty = NORMAL):
         self.rng = random.Random(seed)
+        self.difficulty = difficulty
         self.player = Player(*PLAYER_START)
         self.enemies: list[Enemy] = []
         self.pickups: list[Pickup] = []
@@ -242,7 +318,8 @@ class Game:
     def spawn_wave(self) -> None:
         self.wave += 1
         self.between_waves = False
-        count = min(2 + self.wave, len(SPAWN_POINTS))
+        difficulty = self.difficulty
+        count = min(difficulty.wave_count(self.wave), len(SPAWN_POINTS))
         candidates = [
             point
             for point in SPAWN_POINTS
@@ -252,9 +329,9 @@ class Game:
         while len(candidates) < count:
             candidates.append(self.rng.choice(SPAWN_POINTS))
 
-        health = 55 + min(45, (self.wave - 1) * 5)
-        speed = min(1.65, 0.90 + self.wave * 0.08)
-        damage = min(13, 6 + self.wave)
+        health = difficulty.enemy_health(self.wave)
+        speed = difficulty.enemy_speed(self.wave)
+        damage = difficulty.enemy_damage(self.wave)
         for x, y in candidates[:count]:
             self.enemies.append(
                 Enemy(
@@ -263,10 +340,20 @@ class Game:
                     health=health,
                     speed=speed,
                     damage=damage,
-                    cooldown=self.rng.uniform(0.7, 1.5),
+                    cooldown=self.rng.uniform(*difficulty.enemy_spawn_cooldown),
                 )
             )
-        self.set_message(f"WAVE {self.wave} — {count} hostiles inbound", 2.4)
+        noun = "enemy" if count == 1 else "enemies"
+        if self.wave == 1 and difficulty.auto_reload:
+            self.set_message(
+                f"WAVE 1 — {count} {noun}! Turn with LEFT/RIGHT, aim the + at it, "
+                "press SPACE",
+                4.0,
+            )
+        else:
+            self.set_message(
+                difficulty.wave_message.format(wave=self.wave, count=count), 2.4
+            )
 
     def rotate(self, amount: float) -> None:
         self.player.angle = wrap_angle(self.player.angle + amount)
@@ -322,26 +409,12 @@ class Game:
         self.shot_cooldown = SHOT_DELAY
         self.muzzle_flash = 0.09
 
-        target: Enemy | None = None
-        target_distance = float("inf")
-        for enemy in self.enemies:
-            dx, dy = enemy.x - self.player.x, enemy.y - self.player.y
-            distance = math.hypot(dx, dy)
-            relative = wrap_angle(math.atan2(dy, dx) - self.player.angle)
-            tolerance = max(0.025, math.atan2(0.34, distance))
-            if (
-                abs(relative) <= tolerance
-                and distance < target_distance
-                and has_line_of_sight(self.player.x, self.player.y, enemy.x, enemy.y)
-            ):
-                target = enemy
-                target_distance = distance
-
+        target = self._find_target()
         if target is None:
             return True
 
         self.hits += 1
-        target.health -= SHOT_DAMAGE
+        target.health -= self.difficulty.shot_damage
         target.hit_flash = 0.13
         if target.health <= 0:
             self.enemies.remove(target)
@@ -359,11 +432,44 @@ class Game:
                     f"Sector clear! +{bonus} · +8 reserve · next wave in 3", 2.5
                 )
             else:
-                self.set_message(f"Hostile neutralized +{reward}", 1.0)
+                message = (
+                    self.difficulty.first_kill_message.format(reward=reward)
+                    if self.kills == 1
+                    else f"Hostile neutralized +{reward}"
+                )
+                self.set_message(message, 1.2)
         return True
 
+    def _find_target(self) -> Enemy | None:
+        """Nearest enemy inside the aim cone with a clear shot."""
+        difficulty = self.difficulty
+        target: Enemy | None = None
+        target_distance = float("inf")
+        for enemy in self.enemies:
+            dx, dy = enemy.x - self.player.x, enemy.y - self.player.y
+            distance = math.hypot(dx, dy)
+            relative = wrap_angle(math.atan2(dy, dx) - self.player.angle)
+            tolerance = max(
+                difficulty.aim_min_angle,
+                math.atan2(difficulty.aim_radius, distance),
+            )
+            if (
+                abs(relative) <= tolerance
+                and distance < target_distance
+                and has_line_of_sight(self.player.x, self.player.y, enemy.x, enemy.y)
+            ):
+                target = enemy
+                target_distance = distance
+        return target
+
+    def aim_target(self) -> Enemy | None:
+        """The enemy the next shot would hit — the renderer highlights it."""
+        if self.game_over:
+            return None
+        return self._find_target()
+
     def _drop_pickup(self, x: float, y: float) -> None:
-        if self.rng.random() > 0.34:
+        if self.rng.random() > self.difficulty.drop_chance:
             return
         kind = "med" if self.player.health < 65 and self.rng.random() < 0.55 else "ammo"
         self.pickups.append(Pickup(x, y, kind))
@@ -419,9 +525,10 @@ class Game:
             enemy.y = next_y
 
     def _enemy_attack(self, enemy: Enemy, distance: float) -> None:
-        enemy.cooldown = self.rng.uniform(0.85, 1.35)
+        difficulty = self.difficulty
+        enemy.cooldown = self.rng.uniform(*difficulty.attack_cooldown)
         enemy.attack_flash = 0.14
-        hit_chance = max(0.25, 0.82 - distance * 0.065)
+        hit_chance = difficulty.hit_chance(distance)
         if self.rng.random() >= hit_chance:
             return
         self.player.health = max(0, self.player.health - enemy.damage)
@@ -449,7 +556,7 @@ class Game:
             if not visible or distance > 1.35:
                 self._move_enemy(enemy, direction_x, direction_y, dt)
 
-            if visible and distance <= 8.5 and enemy.cooldown <= 0:
+            if visible and distance <= self.difficulty.attack_range and enemy.cooldown <= 0:
                 self._enemy_attack(enemy, distance)
                 if self.game_over:
                     break
@@ -482,6 +589,12 @@ class Game:
             self.reloading = max(0.0, self.reloading - dt)
             if self.reloading == 0:
                 self._finish_reload()
+        elif (
+            self.difficulty.auto_reload
+            and self.player.ammo == 0
+            and self.player.reserve > 0
+        ):
+            self.begin_reload()
 
         if self.between_waves:
             self.wave_delay -= dt
@@ -587,6 +700,7 @@ class TerminalRenderer:
         kind: str,
         view_height: int,
         horizon: int,
+        aimed=None,
     ) -> None:
         width = len(cells[0])
         dx, dy = obj.x - game.player.x, obj.y - game.player.y
@@ -638,6 +752,17 @@ class TerminalRenderer:
                     char = "+" if obj.kind == "med" else "="
                 if char != " ":
                     self._put(cells, screen_x, screen_y, char, attr)
+
+        if kind == "enemy" and obj is aimed:
+            marker_y = top - 1
+            if 1 <= marker_y < view_height:
+                self._put(
+                    cells,
+                    center_x,
+                    marker_y,
+                    "!",
+                    cpair(DANGER_COLOR) | curses.A_BOLD | curses.A_REVERSE,
+                )
 
     def _draw_minimap(self, cells, game: Game) -> None:
         height, width = len(cells), len(cells[0])
@@ -702,12 +827,13 @@ class TerminalRenderer:
     def render(self, game: Game, highscore: int, paused: bool = False) -> bool:
         self.screen.erase()
         height, width = self.screen.getmaxyx()
-        if width < 60 or height < 20:
+        if width < 56 or height < 16:
             lines = (
-                "SECTOR ZERO",
-                "Terminal too small.",
-                f"Need at least 60x20; current size is {width}x{height}.",
-                "Resize the terminal, or press Q to quit.",
+                "SECTOR ZERO needs a bigger window.",
+                f"Your terminal is {width}x{height}; the game needs at least 56x16.",
+                "Terminal.app: press Cmd and - to shrink the text, or drag the",
+                "window's corner to make it wider. The game then appears here.",
+                "Press Q to quit.",
             )
             for index, line in enumerate(lines):
                 try:
@@ -758,8 +884,27 @@ class TerminalRenderer:
             ),
             reverse=True,
         )
+        aimed = game.aim_target()
         for obj, kind in objects:
-            self._draw_sprite(cells, depths, game, obj, kind, view_height, horizon)
+            self._draw_sprite(
+                cells, depths, game, obj, kind, view_height, horizon, aimed
+            )
+
+        # Edge arrows pointing at enemies outside the field of view.
+        for enemy in game.enemies:
+            dx, dy = enemy.x - player.x, enemy.y - player.y
+            distance = math.hypot(dx, dy)
+            relative = wrap_angle(math.atan2(dy, dx) - player.angle)
+            if distance < 15.0 and abs(relative) > FOV * 0.55:
+                arrow = ">" if relative > 0 else "<"
+                edge_x = width - 2 if relative > 0 else 1
+                self._put(
+                    cells,
+                    edge_x,
+                    horizon,
+                    arrow,
+                    cpair(ENEMY_COLOR) | curses.A_BOLD | curses.A_REVERSE,
+                )
 
         crosshair_attr = cpair(HUD_COLOR) | curses.A_BOLD
         self._put(cells, width // 2, horizon, "+", crosshair_attr)
@@ -799,7 +944,7 @@ class TerminalRenderer:
         )
         detail = (
             f" HOSTILES {len(game.enemies):02d}   KILLS {game.kills:03d}"
-            f"   ACCURACY {game.accuracy:02d}%   BEST {max(highscore, game.score):06d} "
+            f"   H = HELP   MODE {game.difficulty.label} "
         )
         if game.reloading:
             progress = 1 - game.reloading / RELOAD_TIME
@@ -808,8 +953,15 @@ class TerminalRenderer:
         elif game.message_time > 0:
             message = game.message
         else:
-            message = "Clear the sector. Stay mobile."
-        controls = " WASD move  arrows turn  SPACE fire  R reload  M map  P pause  Q quit "
+            message = game.difficulty.idle_message
+        if width >= 74:
+            controls = (
+                " WASD/arrows move  SPACE fire  H help  M map  P pause  Q quit "
+                if game.difficulty.auto_reload
+                else " WASD/arrows move  SPACE fire  R reload  H help  M map  P pause  Q quit "
+            )
+        else:
+            controls = " arrows move  SPACE fire  H help  Q quit "
 
         self._text(cells, 0, view_height, "=" * width, cpair(WALL_COLOR) | curses.A_DIM)
         self._text(cells, 0, view_height + 1, status[:width], cpair(HUD_COLOR) | curses.A_BOLD)
@@ -874,32 +1026,101 @@ def _center_lines(screen, lines, start_y: int | None = None) -> None:
     screen.refresh()
 
 
-def title_screen(screen) -> bool:
+def title_screen(screen, default: str = "easy") -> tuple[bool, Difficulty]:
+    """Show the title. Returns (start_game, difficulty)."""
+    selected = DIFFICULTIES.get(default, EASY)
     screen.nodelay(False)
     while True:
         _center_lines(
             screen,
             [
                 ("S E C T O R   Z E R O", curses.A_BOLD),
-                ("A TERMINAL RAYCAST FPS", cpair(HUD_COLOR) | curses.A_BOLD),
+                ("A TERMINAL SHOOTER — SIMPLE TO LEARN", cpair(HUD_COLOR) | curses.A_BOLD),
                 "",
-                "The station is overrun. Survive the waves.",
+                "Red enemies walk toward you. Shoot them before they",
+                "shoot you. Clear waves to score points.",
                 "",
-                "W/S move    A/D strafe    LEFT/RIGHT turn",
-                "SPACE fire  R reload      M minimap",
-                "P pause     Q quit",
+                "  Move:  W / S or Up / Down      Turn:  Left / Right arrows",
+                "  Shoot: SPACE      Help: H at any time",
                 "",
-                ("Green + = medkit    Green = = ammunition", cpair(PICKUP_COLOR)),
+                ("CHOOSE A DIFFICULTY  (press 1 or 2)", curses.A_BOLD),
+                (
+                    f"{'>' if selected is EASY else ' '} [1] EASY    slower enemies,"
+                    " aim assist, auto-reload",
+                    curses.A_BOLD if selected is EASY else 0,
+                ),
+                (
+                    f"{'>' if selected is NORMAL else ' '} [2] NORMAL  the original"
+                    " challenge",
+                    curses.A_BOLD if selected is NORMAL else 0,
+                ),
                 "",
-                ("PRESS ENTER TO DEPLOY", curses.A_BOLD | curses.A_REVERSE),
+                ("PRESS ENTER TO START", curses.A_BOLD | curses.A_REVERSE),
                 "Q to quit · best played at 80x24 or larger",
             ],
         )
         key = screen.getch()
         if key in (ord("q"), ord("Q")):
-            return False
-        if key in (curses.KEY_ENTER, 10, 13, ord(" ")):
-            return True
+            return False, selected
+        if key in (ord("1"), ord("e"), ord("E")):
+            selected = EASY
+        elif key in (ord("2"), ord("n"), ord("N")):
+            selected = NORMAL
+        elif key in (
+            curses.KEY_ENTER,
+            10,
+            13,
+            ord(" "),
+            ord("w"),
+            ord("W"),
+            ord("a"),
+            ord("A"),
+            ord("s"),
+            ord("S"),
+            curses.KEY_UP,
+            curses.KEY_DOWN,
+            curses.KEY_LEFT,
+            curses.KEY_RIGHT,
+        ):
+            return True, selected
+
+
+def help_screen(screen) -> str:
+    """Full-screen how-to-play. Returns "resume" or "quit"."""
+    screen.nodelay(False)
+    while True:
+        _center_lines(
+            screen,
+            [
+                ("H O W   T O   P L A Y", curses.A_BOLD | curses.A_REVERSE),
+                "",
+                "You are inside a station. Red enemies walk toward you.",
+                "Shoot them before they shoot you. Clear waves to score.",
+                "",
+                "THE VIEW",
+                "  The yellow + in the middle is your aim.",
+                "  A red ! above an enemy = your next shot will hit it.",
+                "  Red < or > at a screen edge = enemy on that side.",
+                "  Corner map: @ is you, E is an enemy.",
+                "",
+                "CONTROLS",
+                "  W or Up = forward     S or Down = backward",
+                "  A / D = strafe        Left / Right = turn",
+                "  Space = shoot         R = reload (EASY does it for you)",
+                "  M = map   P = pause   Q = quit",
+                "",
+                "PICKUPS",
+                "  Green + = medkit (+30 armor)   Green = = ammo (+18)",
+                "",
+                ("Press H or ENTER to keep playing", curses.A_BOLD),
+                "Q quits the game",
+            ],
+        )
+        key = screen.getch()
+        if key in (ord("q"), ord("Q")):
+            return "quit"
+        if key in (ord("h"), ord("H"), 27, curses.KEY_ENTER, 10, 13, ord(" ")):
+            return "resume"
 
 
 def game_over_screen(screen, game: Game, highscore: int) -> bool:
@@ -914,6 +1135,7 @@ def game_over_screen(screen, game: Game, highscore: int) -> bool:
                 f"FINAL SCORE  {game.score:06d}",
                 f"BEST SCORE   {highscore:06d}",
                 f"WAVE         {game.wave}",
+                f"MODE         {game.difficulty.label}",
                 f"KILLS        {game.kills}",
                 f"ACCURACY     {game.accuracy}%",
                 "",
@@ -928,9 +1150,9 @@ def game_over_screen(screen, game: Game, highscore: int) -> bool:
             return False
 
 
-def run_round(screen, highscore: int) -> tuple[Game, bool]:
+def run_round(screen, highscore: int, difficulty: Difficulty) -> tuple[Game, bool]:
     """Run one life. Returns (game, quit_requested)."""
-    game = Game()
+    game = Game(difficulty=difficulty)
     renderer = TerminalRenderer(screen)
     screen.keypad(True)
     screen.nodelay(True)
@@ -955,6 +1177,10 @@ def run_round(screen, highscore: int) -> tuple[Game, bool]:
                 held.clear()
             elif key in (ord("m"), ord("M")):
                 renderer.show_map = not renderer.show_map
+            elif key in (ord("h"), ord("H"), ord("?")):
+                if help_screen(screen) == "quit":
+                    quit_requested = True
+                held.clear()
             elif key == curses.KEY_RESIZE:
                 screen.clear()
             elif not paused and key in (ord("r"), ord("R")):
@@ -1007,11 +1233,18 @@ def main(screen) -> None:
     screen.keypad(True)
     init_colors()
     highscore = load_highscore()
-    if not title_screen(screen):
+    default_difficulty = "easy"
+    for argument in sys.argv[1:]:
+        if argument.lower() in ("easy", "1"):
+            default_difficulty = "easy"
+        elif argument.lower() in ("normal", "2"):
+            default_difficulty = "normal"
+    started, difficulty = title_screen(screen, default_difficulty)
+    if not started:
         return
 
     while True:
-        game, quit_requested = run_round(screen, highscore)
+        game, quit_requested = run_round(screen, highscore, difficulty)
         if game.score > highscore:
             highscore = game.score
             save_highscore(highscore)

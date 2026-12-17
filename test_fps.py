@@ -163,6 +163,78 @@ class PickupAndWaveTests(unittest.TestCase):
         self.assertEqual(len(self.game.enemies), min(2 + self.game.wave, len(fps.SPAWN_POINTS)))
 
 
+class EasyModeTests(unittest.TestCase):
+    def test_first_easy_wave_is_a_single_enemy(self):
+        game = fps.Game(seed=5, difficulty=fps.EASY)
+        self.assertEqual(game.wave, 1)
+        self.assertEqual(len(game.enemies), 1)
+
+    def test_easy_waves_grow_more_slowly(self):
+        game = fps.Game(seed=6, difficulty=fps.EASY)
+        game.enemies = []
+        game.wave = 4
+        game.spawn_wave()  # wave becomes 5 -> min(1 + 5 // 2, 9) = 3
+        self.assertEqual(len(game.enemies), 3)
+
+    def test_easy_auto_reloads_when_magazine_empty(self):
+        game = fps.Game(seed=5, difficulty=fps.EASY)
+        game.enemies = []
+        game.between_waves = True
+        game.wave_delay = 999
+        game.player.ammo = 0
+        game.player.reserve = 12
+        game.update(0.01)
+        self.assertGreater(game.reloading, 0)
+        game.update(fps.RELOAD_TIME + 0.01)
+        self.assertEqual(game.player.ammo, fps.MAGAZINE_SIZE)
+        self.assertEqual(game.player.reserve, 0)
+
+    def test_normal_does_not_auto_reload(self):
+        game = fps.Game(seed=5)
+        game.enemies = []
+        game.between_waves = True
+        game.wave_delay = 999
+        game.player.ammo = 0
+        game.player.reserve = 12
+        game.update(0.01)
+        self.assertEqual(game.reloading, 0)
+
+    def test_aim_assist_hits_slightly_off_center_enemy(self):
+        distance, offset = 6.0, 0.08
+        game = fps.Game(seed=7, difficulty=fps.EASY)
+        game.enemies = []
+        game.between_waves = True
+        game.wave_delay = 999
+        game.player.x, game.player.y, game.player.angle = 1.5, 1.5, 0.0
+        enemy = fps.Enemy(
+            1.5 + distance * math.cos(offset),
+            1.5 + distance * math.sin(offset),
+            health=200,
+        )
+        game.enemies = [enemy]
+        self.assertTrue(game.shoot())
+        self.assertEqual(game.hits, 1)
+
+        normal = fps.Game(seed=7)
+        normal.enemies = []
+        normal.between_waves = True
+        normal.wave_delay = 999
+        normal.player.x, normal.player.y, normal.player.angle = 1.5, 1.5, 0.0
+        target = fps.Enemy(enemy.x, enemy.y, health=200)
+        normal.enemies = [target]
+        normal.shoot()
+        self.assertEqual(normal.hits, 0)
+
+    def test_aim_target_reports_lockable_enemy(self):
+        game = fps.Game(seed=8, difficulty=fps.EASY)
+        game.enemies = []
+        game.between_waves = True
+        game.wave_delay = 999
+        enemy = fps.Enemy(3.5, 1.5, health=80)
+        game.enemies = [enemy]
+        self.assertIs(game.aim_target(), enemy)
+
+
 class RendererTests(unittest.TestCase):
     def test_minimap_enemy_uses_player_centered_coordinates(self):
         game = fps.Game(seed=4)
