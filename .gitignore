@@ -1,0 +1,9 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Local game state
+.sector_zero_highscore
+
+# OS cruft
+.DS_Store
